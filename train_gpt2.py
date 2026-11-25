@@ -52,6 +52,7 @@ class GPTConfig:
     n_layers : int = 12 # number of dense layers
     n_heads : int = 12 # number of attention heads
     dim : int = 768 # dim or n_embd, embedding dimension
+    norm_eps : float = 1e-5 # epsilon for RMSNorm
 
 # MHSA = Multi-Head Self Attention
 class CausalSelfAttention(nn.Module):
@@ -107,9 +108,9 @@ class MLP(nn.Module):
 class Block(nn.Module):
     def __init__(self, model_args : GPTConfig):
         super().__init__()
-        self.ln_1 = nn.LayerNorm(model_args.dim)
+        self.ln_1 = nn.RMSNorm(model_args.dim, eps=model_args.norm_eps)
         self.attn = CausalSelfAttention(model_args)
-        self.ln_2 = nn.LayerNorm(model_args.dim)
+        self.ln_2 = nn.RMSNorm(model_args.dim, eps=model_args.norm_eps)
         self.mlp = MLP(model_args)
 
     def forward(self, x):
@@ -128,7 +129,7 @@ class GPT(nn.Module):
             wte = nn.Embedding(model_args.vocab_size, model_args.dim),
             wpe = nn.Embedding(model_args.max_seq_len, model_args.dim),
             h = nn.ModuleList([Block(model_args) for _ in range(model_args.n_layers)]),
-            ln_f = nn.LayerNorm(model_args.dim),
+            ln_f = nn.RMSNorm(model_args.dim, eps=model_args.norm_eps),
         ))
 
         self.lm_head = nn.Linear(model_args.dim, model_args.vocab_size, bias=False)
