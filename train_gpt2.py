@@ -1,4 +1,3 @@
-from dataclasses import dataclass
 import numpy as np
 
 # PyTorch libraries
@@ -14,6 +13,12 @@ import os
 import torch.distributed as dist
 from torch.distributed import init_process_group, destroy_process_group
 from torch.nn.parallel import DistributedDataParallel as DDP
+
+# Import the GPTConfig dataclass from model_args.py
+from model_args import GPTConfig
+
+# RoPE functions
+from rope import precompute_freqs_cis, apply_rotary_emb
 
 ddp = int(os.environ.get('RANK', -1)) != -1
 if ddp:
@@ -45,15 +50,6 @@ else:
         device = torch.device("cpu")
         print("Running on CPU")
 
-@dataclass
-class GPTConfig:
-    max_seq_len : int = 1024 # block size
-    vocab_size : int = 50257
-    n_layers : int = 12 # number of dense layers
-    n_heads : int = 12 # number of attention heads
-    dim : int = 768 # dim or n_embd, embedding dimension
-    norm_eps : float = 1e-5 # epsilon for RMSNorm
-
 # MHSA = Multi-Head Self Attention
 class CausalSelfAttention(nn.Module):
     def __init__(self, model_args : GPTConfig):
@@ -70,14 +66,23 @@ class CausalSelfAttention(nn.Module):
         self.dim = model_args.dim
         self.head_dim = self.dim // self.n_heads
 
-    def forward(self, x):
+    def forward(self, x, freqs_cis):
         batch_size, seq_len, dim = x.size() # [batch_size, seq_len, dim]
 
         qkv = self.c_attn(x) # [batch_size, seq_len, dim] --> [batch_size, seq_len, 3 * dim]
         q, k, v = qkv.split(self.dim, dim=2) # [batch_size, seq_len, dim] * 3
 
-        q = q.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
-        k = k.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
+        q = q.view(batch_size, seq_len, self.n_heads, self.head_dim) # [batch_size, seq_len, n_heads, head_dim]
+        k = k.view(batch_size, seq_len, self.n_heads, self.head_dim) # [batch_size, seq_len, n_heads, head_dim]
+
+        # Apply RoPE to q and k
+        q = apply_rotary_emb(q, freqs_cis) # [batch_size, seq_len, n_heads, head_dim]
+        k = apply_rotary_emb(k, freqs_cis) # [batch_size, seq_len, n_heads, head_dim]
+
+        # Transpose for attention computation
+        q = q.transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
+        k = k.transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
+
         v = v.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
 
         # Using Flash Attention via PyTorch SDPA
@@ -113,8 +118,8 @@ class Block(nn.Module):
         self.ln_2 = nn.RMSNorm(model_args.dim, eps=model_args.norm_eps)
         self.mlp = MLP(model_args)
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))
+    def forward(self, x, freqs_cis):
+        x = x + self.attn(self.ln_1(x), freqs_cis)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -127,7 +132,6 @@ class GPT(nn.Module):
 
         self.transformer = nn.ModuleDict(dict(
             wte = nn.Embedding(model_args.vocab_size, model_args.dim),
-            wpe = nn.Embedding(model_args.max_seq_len, model_args.dim),
             h = nn.ModuleList([Block(model_args) for _ in range(model_args.n_layers)]),
             ln_f = nn.RMSNorm(model_args.dim, eps=model_args.norm_eps),
         ))
@@ -140,6 +144,9 @@ class GPT(nn.Module):
 
         # init params
         self.apply(self._init_weights)
+
+        # Non-persistent buffer: moves with model.to(device), excluded from optimizer params and checkpoints
+        self.register_buffer("freqs_cis", precompute_freqs_cis(model_args), persistent=False)
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
@@ -157,14 +164,11 @@ class GPT(nn.Module):
         batch_size, seq_len = idx.size()
         assert seq_len <= self.model_args.max_seq_len, f"Cannot forward sequence of length {seq_len}, block size is only {self.model_args.max_seq_len}"
 
-        pos = torch.arange(0, seq_len, dtype=torch.long, device=idx.device) # [seq_len]
-        pos_emb = self.transformer.wpe(pos) # [seq_len, dim]
-        tok_emb = self.transformer.wte(idx) # [batch_size, seq_len, dim]
-
-        x = tok_emb + pos_emb # [batch_size, seq_len, dim]
+        x = self.transformer.wte(idx) # [batch_size, seq_len, dim]
+        freqs_cis = self.freqs_cis[:seq_len, :]
 
         for block in self.transformer.h:
-            x = block(x)
+            x = block(x, freqs_cis)
 
         x = self.transformer.ln_f(x) # [batch_size, seq_len, dim]
         logits = self.lm_head(x) # [batch_size, seq_len, vocab_size]
