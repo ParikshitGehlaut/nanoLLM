@@ -314,6 +314,13 @@ if ddp:
 
 raw_model = model.module if ddp else model
 
+# Get the number of parameters and FLOPs per token
+nparams, num_flops_per_token = raw_model.model_args.get_nparams_and_flops(raw_model, T)
+
+if master_process:
+    print(f"Number of parameters: {nparams}")
+    print(f"Number of FLOPs per token: {num_flops_per_token}")
+
 # Optimizer
 optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=min_lr, device=device)
 
@@ -360,10 +367,11 @@ for iter in range(max_steps):
 
     tokens_processed = train_loader.B * train_loader.T * grad_accum_steps * ddp_world_size
     tokens_per_second = tokens_processed / (t1 - t0)
+    achieved_tflops = (num_flops_per_token * tokens_per_second) / 1e12
 
     if master_process and (iter < 10 or iter % 10 == 0):
         with open(log_file, 'a') as f:
-            f.write(f"Step {iter}| Loss: {loss_accum.item():.6f}| Norm: {norm.item():.4f}| Time: {dt:.2f} ms| Tokens/sec: {tokens_per_second:.2f}| LR: {lr:.6e}\n")
+            f.write(f"Step {iter}| Loss: {loss_accum.item():.6f}| Norm: {norm.item():.4f}| Time: {dt:.2f} ms| Tokens/sec: {tokens_per_second:.2f}| LR: {lr:.6e}| Achieved TFLOPs: {achieved_tflops:.2f}\n")
 
         if iter > 0 and iter % 5000 == 0 or last_step:
             # Save a checkpoint every 5000 iterations
