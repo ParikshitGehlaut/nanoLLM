@@ -6,8 +6,11 @@ class GPTConfig:
     max_seq_len : int = 1024 # block size
     vocab_size : int = 50257
     n_layers : int = 12 # number of dense layers
-    n_heads : int = 12 # number of attention heads
+    n_heads : int = 12 # number of query heads
+    n_kv_heads : int = 4 # number of key/value heads for GQA
     dim : int = 768 # dim or n_embd, embedding dimension
+    multiple_of : int = 256 # SwiGLU hidden_dim alignment multiple
+    ffn_dim_multiplier : float | None = None # optional multiplier for SwiGLU hidden_dim
     norm_eps : float = 1e-5 # epsilon for RMSNorm
     rope_theta_base : float = 10000.0 # base for RoPE frequency calculation
 

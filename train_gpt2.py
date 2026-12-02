@@ -49,40 +49,55 @@ else:
         device = torch.device("cpu")
         print("Running on CPU")
 
-# MHSA = Multi-Head Self Attention
+# GQA : Grouped Query Attention
 class CausalSelfAttention(nn.Module):
     def __init__(self, model_args : GPTConfig):
         super().__init__()
         assert model_args.dim % model_args.n_heads == 0
+        assert model_args.n_heads % model_args.n_kv_heads == 0, "n_heads must be divisible by n_kv_heads for GQA"
         self.model_args = model_args
-        # Key, Query, Value projections for all heads
-        self.c_attn = nn.Linear(model_args.dim, 3 * model_args.dim, bias=False)
-        # Output projection
-        self.c_proj = nn.Linear(model_args.dim, model_args.dim, bias=False)
-        # Regularization
-        self.n_heads = model_args.n_heads
-        self.c_proj.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
         self.dim = model_args.dim
+        self.n_heads = model_args.n_heads
+        self.n_kv_heads = model_args.n_kv_heads
         self.head_dim = self.dim // self.n_heads
 
+        self.n_rep = self.n_heads // self.n_kv_heads # number of query heads per key/value head
+
+        self.wq = nn.Linear(self.dim, self.dim, bias=False)
+        self.wk = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
+        self.wv = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
+
+        # Output projection
+        self.c_proj = nn.Linear(model_args.dim, model_args.dim, bias=False)
+        self.c_proj.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
+
+    def repeat_kv(self, x, n_rep):
+        assert self.n_kv_heads * n_rep == self.n_heads, "n_kv_heads * n_rep must equal n_heads"
+        if n_rep == 1:
+            return x
+        batch_size, n_kv_heads, seq_len, head_dim = x.size()
+        return (
+            x[:, :, None, :, :].expand(batch_size, n_kv_heads, n_rep, seq_len, head_dim).reshape(batch_size, n_kv_heads * n_rep, seq_len, head_dim)
+        )
+    
     def forward(self, x, freqs_cis):
-        batch_size, seq_len, dim = x.size() # [batch_size, seq_len, dim]
+        batch_size, seq_len, _ = x.size() # [batch_size, seq_len, dim]
 
-        qkv = self.c_attn(x) # [batch_size, seq_len, dim] --> [batch_size, seq_len, 3 * dim]
-        q, k, v = qkv.split(self.dim, dim=2) # [batch_size, seq_len, dim] * 3
-
-        q = q.view(batch_size, seq_len, self.n_heads, self.head_dim) # [batch_size, seq_len, n_heads, head_dim]
-        k = k.view(batch_size, seq_len, self.n_heads, self.head_dim) # [batch_size, seq_len, n_heads, head_dim]
+        q = self.wq(x).view(batch_size, seq_len, self.n_heads, self.head_dim) # [batch_size, seq_len, n_heads, head_dim]
+        k = self.wk(x).view(batch_size, seq_len, self.n_kv_heads, self.head_dim) # [batch_size, seq_len, n_kv_heads, head_dim]
+        v = self.wv(x).view(batch_size, seq_len, self.n_kv_heads, self.head_dim) # [batch_size, seq_len, n_kv_heads, head_dim]
 
         # Apply RoPE to q and k
         q = apply_rotary_emb(q, freqs_cis) # [batch_size, seq_len, n_heads, head_dim]
-        k = apply_rotary_emb(k, freqs_cis) # [batch_size, seq_len, n_heads, head_dim]
+        k = apply_rotary_emb(k, freqs_cis) # [batch_size, seq_len, n_kv_heads, head_dim]
 
         # Transpose for attention computation
         q = q.transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
-        k = k.transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
+        k = k.transpose(1, 2) # [batch_size, n_kv_heads, seq_len, head_dim]
+        v = v.transpose(1, 2) # [batch_size, n_kv_heads, seq_len, head_dim]
 
-        v = v.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
+        k = self.repeat_kv(k, self.n_rep) # [batch_size, n_heads, seq_len, head_dim]
+        v = self.repeat_kv(v, self.n_rep) # [batch_size, n_heads, seq_len, head_dim]
 
         # Using Flash Attention via PyTorch SDPA
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True) # [batch_size, n_heads, seq_len, head_dim]
@@ -92,21 +107,23 @@ class CausalSelfAttention(nn.Module):
 
         return y
 
-# MLP
+# SwiGLU MLP
 class MLP(nn.Module):
     def __init__(self, model_args : GPTConfig):
         super().__init__()
         self.model_args = model_args
-        self.c_fc = nn.Linear(model_args.dim, 4 * model_args.dim, bias=False)
-        self.c_proj = nn.Linear(4 * model_args.dim, model_args.dim, bias=False)
-        self.act = nn.GELU()
-        self.c_proj.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
+        hidden_dim = int(2 * 4 * model_args.dim / 3)
+        if model_args.ffn_dim_multiplier is not None:
+            hidden_dim = int(model_args.ffn_dim_multiplier * hidden_dim)
+        hidden_dim = model_args.multiple_of * ((hidden_dim + model_args.multiple_of - 1) // model_args.multiple_of)
+
+        self.w1 = nn.Linear(model_args.dim, hidden_dim, bias=False) # gate projection
+        self.w3 = nn.Linear(model_args.dim, hidden_dim, bias=False) # up projection
+        self.w2 = nn.Linear(hidden_dim, model_args.dim, bias=False) # down projection
+        self.w2.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
 
     def forward(self, x):
-        x = self.c_fc(x) # [batch_size, seq_len, 4 * dim]
-        x = self.act(x) # [batch_size, seq_len, 4 * dim]
-        x = self.c_proj(x) # [batch_size, seq_len, dim]
-        return x
+        return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 # Decoder Layer
 class Block(nn.Module):

@@ -28,9 +28,7 @@ def precompute_freqs_cis(args : GPTConfig) -> torch.Tensor:
 
     # Compute the outer product : Positions x Frequencies
     freqs = torch.outer(t, freqs) # [seq_len, head_dim/2]
-
-    # Convert to complex numbers (cosine and sine components)
-    freqs_cis = torch.polar(torch.ones_like(freqs), freqs) # [seq_len, head_dim/2] in complex form
+    freqs_cis = torch.stack((freqs.cos(), freqs.sin()), dim=-1) # [seq_len, head_dim // 2, 2]
     return freqs_cis
 
 def apply_rotary_emb(x : torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
@@ -47,15 +45,14 @@ def apply_rotary_emb(x : torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
 
     # Ensure the input tensor has the correct shape
     assert x.ndim == 4, "Input tensor must be 4-dimensional [batch_size, seq_len, num_heads, head_dim]"
-
-    # x [B, S, H, D] --> [B, S, H, D/2, 2]
     dtype = x.dtype
-    x = torch.view_as_complex(x.float().view(*x.shape[:-1], x.shape[-1] // 2, 2)) # [B, S, H, D/2] in complex form
 
-    # freqs_cis [S, D/2] --> [1, S, 1, D/2]
-    freqs_cis = freqs_cis.view(1, x.size(1), 1, x.size(-1)) # [1, S, 1, D/2] in complex form
+    # x [B, S, H, D] --> [B, S, H, D/2]
+    x1, x2 = x.float().view(*x.shape[:-1], -1, 2).unbind(-1)
 
-    # Apply the RoPE by multiplying the complex representations and then converting back to real form
-    y = torch.view_as_real(x * freqs_cis).flatten(3) # [B, S, H, D] back to real form
-
-    return y.to(dtype) # Return to original dtype
+    cos, sin = freqs_cis.view(1, x.size(1), 1, -1, 2).unbind(-1)
+  
+    out1 = x1 * cos - x2 * sin
+    out2 = x1 * sin + x2 * cos
+    y = torch.stack((out1, out2), dim=-1).flatten(3)                                                                                
+    return y.to(dtype)
