@@ -1,3 +1,5 @@
+import time
+import math
 import numpy as np
 
 # PyTorch libraries
@@ -5,16 +7,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-import time
-import math
-
 # Distributed training libraries
 import os
 import torch.distributed as dist
 from torch.distributed import init_process_group, destroy_process_group
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-# Import the GPTConfig dataclass from model_args.py
+# Import the GPTConfig dataclass
 from model_args import GPTConfig
 
 # RoPE functions
@@ -57,9 +56,9 @@ class CausalSelfAttention(nn.Module):
         assert model_args.dim % model_args.n_heads == 0
         self.model_args = model_args
         # Key, Query, Value projections for all heads
-        self.c_attn = nn.Linear(model_args.dim, 3 * model_args.dim)
+        self.c_attn = nn.Linear(model_args.dim, 3 * model_args.dim, bias=False)
         # Output projection
-        self.c_proj = nn.Linear(model_args.dim, model_args.dim)
+        self.c_proj = nn.Linear(model_args.dim, model_args.dim, bias=False)
         # Regularization
         self.n_heads = model_args.n_heads
         self.c_proj.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
@@ -98,8 +97,8 @@ class MLP(nn.Module):
     def __init__(self, model_args : GPTConfig):
         super().__init__()
         self.model_args = model_args
-        self.c_fc = nn.Linear(model_args.dim, 4 * model_args.dim)
-        self.c_proj = nn.Linear(4 * model_args.dim, model_args.dim)
+        self.c_fc = nn.Linear(model_args.dim, 4 * model_args.dim, bias=False)
+        self.c_proj = nn.Linear(4 * model_args.dim, model_args.dim, bias=False)
         self.act = nn.GELU()
         self.c_proj.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
 
@@ -125,7 +124,6 @@ class Block(nn.Module):
 
 # Model 
 class GPT(nn.Module):
-
     def __init__(self, model_args : GPTConfig):
         super().__init__()
         self.model_args = model_args
@@ -138,10 +136,6 @@ class GPT(nn.Module):
 
         self.lm_head = nn.Linear(model_args.dim, model_args.vocab_size, bias=False)
 
-        # Weight Sharing Scheme: The embedding weights and the output projection weights are shared.
-        # Shape of wte: [vocab_size, dim], shape of lm_head.weight: [vocab_size, dim], In PyTorch, weight.shape = [out_features, in_features] 
-        self.lm_head.weight = self.transformer.wte.weight
-
         # init params
         self.apply(self._init_weights)
 
@@ -150,14 +144,18 @@ class GPT(nn.Module):
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
-            std = 0.02
+            if module is self.lm_head:
+                nn.init.zeros_(module.weight)
+                return
+            std = module.in_features ** -0.5 # 1 / sqrt(n) fan-in scaling
             if hasattr(module, 'NANOLLM_SCALE_INIT'):
-                std *= (2 * self.model_args.n_layers) ** -0.5
-            nn.init.normal_(module.weight, mean=0.0, std=std)
+                std *= (2 * self.model_args.n_layers) ** -0.5 # 1 / sqrt(2L) depth scaling
+            nn.init.trunc_normal_(module.weight, mean=0.0, std=std, a=-3.0 * std, b=3.0 * std)
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
-            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            std = 1.0
+            nn.init.trunc_normal_(module.weight, mean=0.0, std=std, a=-3.0 * std, b=3.0 * std)
 
     def forward(self, idx, targets=None):
         # idx is shape : [batch_size, seq_len]
@@ -405,9 +403,6 @@ for iter in range(max_steps):
         if master_process:
             with open(log_file, 'a') as f:
                 f.write(f"Validation Loss: {val_loss_accum.item():.6f}\n")
-
-    
-
 
 if ddp:
     destroy_process_group()
