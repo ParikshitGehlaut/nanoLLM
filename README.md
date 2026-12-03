@@ -6,27 +6,24 @@ A minimal, high-performance PyTorch implementation for pretraining autoregressiv
 
 ## Benchmark & Training Results
 
-| Commit / Milestone | Model | Params | Hardware | Global Batch | Throughput | Step Time | Train Loss | Val Loss | Total Time | Notes |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---|
-| [`v0.1.0`](https://github.com/parikshit/nanoLLM/releases/tag/v0.1.0) | GPT-2 | 124.5M | 8x MI300X | 524,288 tok | **~2.29M tok/s** | **244 ms** | **3.049** | **3.101** | ~28 min (4 ep) | `LayerNorm` + learned `wpe`, FlashAttention (SDPA), BF16, `torch.compile`, Fused AdamW, DDP (RCCL) |
-| [`723c234`](https://github.com/ParikshitGehlaut/nanoLLM/commit/723c234) | GPT-2 | 124.5M | 8x MI300X | 524,288 tok | **~2.41M tok/s** | **218 ms** | **3.681** *(step 1120)* | **3.791** *(step 1000)* | 5 min *(ablation)* | Replaced `LayerNorm` with `nn.RMSNorm` (`+4.17%` mean tok/s vs `v0.1.0` steady-state steps 1–1120, parity loss) |
-| [`63bf115`](https://github.com/ParikshitGehlaut/nanoLLM/commit/63bf115) | GPT-2 | 123.7M | 8x MI300X | 524,288 tok | **~2.28M tok/s** | **230 ms** | **3.689** *(step 1010)* | **3.631** *(step 1000)* | 5 min *(ablation)* | Replaced learned `wpe` with complex RoPE (`rope.py`, $\theta=10000$); **`-0.159` val loss** vs `723c234` at step 1000 (`-5.37%` tok/s from complex-op fallback) |
-| [`208bb0e`](https://github.com/ParikshitGehlaut/nanoLLM/commit/208bb0e) | GPT-2 | 123.7M | 8x MI300X | 524,288 tok | **~2.27M tok/s** | **231 ms** | **3.240** *(step 2390)* | **3.296** *(step 2250)* | 10 min *(ablation)* | Added param/FLOPs accounting (`855.3M` FLOPs/tok, **`1,943 TFLOP/s` mean** / `242.9`/GPU); steady-state `val` **3.632** @ step 1000 → **3.296** @ step 2250 |
-| `GQA + SwiGLU + Real RoPE` *(current)* | Modern Dense | 152.8M | 8x MI300X | 524,288 tok | **~2.49M tok/s** *(2.51M med)* | **211.5 ms** *(208.7 med)* | **3.398** *(step 2450)* | **3.422** *(step 2250)* | 10 min *(ablation)* | Built on [`0498331`](https://github.com/ParikshitGehlaut/nanoLLM/commit/0498331) (untied `lm_head=0`, `bias=False`, fan-in `trunc_normal_`) + GQA (`4` KV heads) + SwiGLU (`2048`) + real `cos`/`sin` RoPE (`0` Inductor warnings, **`2,005 TFLOP/s` med / `250.7`/GPU**, **`+9.45%`** mean tok/s vs `208bb0e`) |
+> **Shared Setup:** **8x AMD Instinct MI300X (BF16)** · `524,288` tokens/step (`B=64`, `T=1024`, DDP RCCL) · `torch.compile` · Fused AdamW
 
-* **Total Tokens Trained (`v0.1.0` 4-epoch run)**: ~3.50 Billion tokens (4 full epochs over 16 ClimbMix shards).
-* **Global Batch Size**: $524,288$ tokens per step ($64\text{ microbatch} \times 1024\text{ seq len} \times 8\text{ GPUs}$, `grad_accum_steps = 1`).
-* **Ablation Progression (10-min Steady-State, Matched Steps 1–2390)**: `208bb0e` (`Tied MHSA + Complex RoPE`: `2.27M tok/s`, `1,943 TFLOP/s` mean, val `3.296` @ 2250) → `Current` (`Untied + GQA 4:12 + SwiGLU + Real RoPE`: **`2.49M tok/s` mean / `2.51M` med**, **`1,985 TFLOP/s` mean / `2,005` med**, `+9.45%` mean / `+9.55%` median tok/s, `+1.85%` over complex-RoPE SwiGLU, val `3.422` @ 2250).
+| Milestone | Model | Params | Run | Throughput (Mean / Med) | Step Time | Val Loss | Key Change |
+|:---|:---|:---:|:---:|:---:|:---:|:---:|:---|
+| [`v0.1.0`](https://github.com/ParikshitGehlaut/nanoLLM/releases/tag/v0.1.0) | GPT-2 | 124.5M | 4 ep (~28m) | 2.29M / 2.32M tok/s | 244.5 ms *(225.7 med)* | **3.101** *(step 6671)* | `LayerNorm` + learned `wpe` baseline (`3.049` train) |
+| [`723c234`](https://github.com/ParikshitGehlaut/nanoLLM/commit/723c234) | GPT-2 | 124.5M | 5m | 2.41M / 2.41M tok/s | 218.0 ms *(217.3 med)* | **3.791** *(step 1000)* | `RMSNorm` (`+4.17%` mean tok/s vs `v0.1.0`) |
+| [`63bf115`](https://github.com/ParikshitGehlaut/nanoLLM/commit/63bf115) | GPT-2 | 123.7M | 5m | 2.28M tok/s | 230.0 ms | **3.631** *(step 1000)* | Complex `RoPE` (`-0.159` val vs `723c234`) |
+| [`208bb0e`](https://github.com/ParikshitGehlaut/nanoLLM/commit/208bb0e) | GPT-2 | 123.7M | 10m | 2.27M / 2.29M tok/s | 231.4 ms *(228.6 med)* | **3.296** *(step 2250)* | Param/FLOPs logging (`1,943 TFLOP/s` mean) |
+| [`ec215f7`](https://github.com/ParikshitGehlaut/nanoLLM/commit/ec215f7) *(latest)* | Dense | 152.8M | 4 ep (~25m) | **2.48M / 2.51M tok/s** | **212.2 ms** *(209.0 med)* | **3.163** *(step 6671)* | Untied `lm_head=0` + `bias=False` + GQA `4:12` + SwiGLU (`2048`) + real `RoPE` (`250.3`/GPU med) |
+
+* **4-Epoch Token Budget**: `~3.50B` tokens (`6,672` steps across `4` epochs over `16` ClimbMix train shards).
+* **Full 4-Epoch Gains (`ec215f7` vs. `v0.1.0`)**: **`+8.20%` mean (`+8.00%` median) tokens/sec** (`2,479,030` vs. `2,291,221` tok/s), **`1,978.6 TFLOP/s` mean / `2,002.3 TFLOP/s` median (`250.3`/GPU)**, **`2,650,265` peak tok/s (`2,115.3 TFLOP/s`)**, and `0` TorchInductor complex-op warnings (`3.109` train / `3.163` val @ Step `6670–6671`).
 
 ---
 
-## Training & Validation Loss Curves
+## Training, Validation & Throughput Plots
 
-Generated via `python plot_loss.py` (`v0.1.0` 4-epoch baseline) and architecture ablation comparisons:
-
-![nanoLLM 4-Epoch Loss and Throughput](assets/loss_curve.png)
-
-![nanoLLM Evolution Across Architecture Changes](assets/latest_changes_comparison.png)
+![nanoLLM Benchmarks Across Changes](assets/latest_changes_comparison.png)
 
 ---
 
