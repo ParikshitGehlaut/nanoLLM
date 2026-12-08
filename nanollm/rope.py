@@ -1,6 +1,5 @@
 import torch
-import math
-from model_args import GPTConfig
+from nanollm.model_args import GPTConfig
 
 def precompute_freqs_cis(args : GPTConfig) -> torch.Tensor:
     """
@@ -37,14 +36,14 @@ def apply_rotary_emb(x : torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
 
     Args:
         x (torch.Tensor): The input tensor of shape [batch_size, seq_len, num_heads, head_dim].
-        freqs_cis (torch.Tensor): The precomputed frequencies in complex form of shape [seq_len, head_dim/2].
+        freqs_cis (torch.Tensor): Sliced cos/sin frequencies of shape [seq_len, head_dim/2, 2].
 
     Returns:
         torch.Tensor: The tensor after applying RoPE, with the same shape as the input.
     """
 
-    # Ensure the input tensor has the correct shape
     assert x.ndim == 4, "Input tensor must be 4-dimensional [batch_size, seq_len, num_heads, head_dim]"
+    assert freqs_cis.size(0) == x.size(1), "Sequence length of freqs_cis must match the input tensor"
     dtype = x.dtype
 
     # x [B, S, H, D] --> [B, S, H, D/2]

@@ -5,7 +5,6 @@ import numpy as np
 # PyTorch libraries
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 # Distributed training libraries
 import os
@@ -14,10 +13,9 @@ from torch.distributed import init_process_group, destroy_process_group
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 # Import the GPTConfig dataclass
-from model_args import GPTConfig
-
-# RoPE functions
-from rope import precompute_freqs_cis, apply_rotary_emb
+from nanollm.model_args import GPTConfig
+# Import the GPT model class
+from nanollm.model import GPT
 
 ddp = int(os.environ.get('RANK', -1)) != -1
 if ddp:
@@ -48,183 +46,6 @@ else:
     else:
         device = torch.device("cpu")
         print("Running on CPU")
-
-# GQA : Grouped Query Attention
-class CausalSelfAttention(nn.Module):
-    def __init__(self, model_args : GPTConfig):
-        super().__init__()
-        assert model_args.dim % model_args.n_heads == 0
-        assert model_args.n_heads % model_args.n_kv_heads == 0, "n_heads must be divisible by n_kv_heads for GQA"
-        self.model_args = model_args
-        self.dim = model_args.dim
-        self.n_heads = model_args.n_heads
-        self.n_kv_heads = model_args.n_kv_heads
-        self.head_dim = self.dim // self.n_heads
-
-        self.n_rep = self.n_heads // self.n_kv_heads # number of query heads per key/value head
-
-        self.wq = nn.Linear(self.dim, self.dim, bias=False)
-        self.wk = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
-        self.wv = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
-
-        # Output projection
-        self.c_proj = nn.Linear(model_args.dim, model_args.dim, bias=False)
-        self.c_proj.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
-
-    def repeat_kv(self, x, n_rep):
-        assert self.n_kv_heads * n_rep == self.n_heads, "n_kv_heads * n_rep must equal n_heads"
-        if n_rep == 1:
-            return x
-        batch_size, n_kv_heads, seq_len, head_dim = x.size()
-        return (
-            x[:, :, None, :, :].expand(batch_size, n_kv_heads, n_rep, seq_len, head_dim).reshape(batch_size, n_kv_heads * n_rep, seq_len, head_dim)
-        )
-    
-    def forward(self, x, freqs_cis):
-        batch_size, seq_len, _ = x.size() # [batch_size, seq_len, dim]
-
-        q = self.wq(x).view(batch_size, seq_len, self.n_heads, self.head_dim) # [batch_size, seq_len, n_heads, head_dim]
-        k = self.wk(x).view(batch_size, seq_len, self.n_kv_heads, self.head_dim) # [batch_size, seq_len, n_kv_heads, head_dim]
-        v = self.wv(x).view(batch_size, seq_len, self.n_kv_heads, self.head_dim) # [batch_size, seq_len, n_kv_heads, head_dim]
-
-        # Apply RoPE to q and k
-        q = apply_rotary_emb(q, freqs_cis) # [batch_size, seq_len, n_heads, head_dim]
-        k = apply_rotary_emb(k, freqs_cis) # [batch_size, seq_len, n_kv_heads, head_dim]
-
-        # Transpose for attention computation
-        q = q.transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
-        k = k.transpose(1, 2) # [batch_size, n_kv_heads, seq_len, head_dim]
-        v = v.transpose(1, 2) # [batch_size, n_kv_heads, seq_len, head_dim]
-
-        k = self.repeat_kv(k, self.n_rep) # [batch_size, n_heads, seq_len, head_dim]
-        v = self.repeat_kv(v, self.n_rep) # [batch_size, n_heads, seq_len, head_dim]
-
-        # Using Flash Attention via PyTorch SDPA
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True) # [batch_size, n_heads, seq_len, head_dim]
-
-        y = y.transpose(1, 2).contiguous().view(batch_size, seq_len, self.dim) # [batch_size, seq_len, dim]
-        y = self.c_proj(y) # [batch_size, seq_len, dim]
-
-        return y
-
-# SwiGLU MLP
-class MLP(nn.Module):
-    def __init__(self, model_args : GPTConfig):
-        super().__init__()
-        self.model_args = model_args
-        hidden_dim = int(2 * 4 * model_args.dim / 3)
-        if model_args.ffn_dim_multiplier is not None:
-            hidden_dim = int(model_args.ffn_dim_multiplier * hidden_dim)
-        hidden_dim = model_args.multiple_of * ((hidden_dim + model_args.multiple_of - 1) // model_args.multiple_of)
-
-        self.w1 = nn.Linear(model_args.dim, hidden_dim, bias=False) # gate projection
-        self.w3 = nn.Linear(model_args.dim, hidden_dim, bias=False) # up projection
-        self.w2 = nn.Linear(hidden_dim, model_args.dim, bias=False) # down projection
-        self.w2.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
-
-    def forward(self, x):
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
-
-# Decoder Layer
-class Block(nn.Module):
-    def __init__(self, model_args : GPTConfig):
-        super().__init__()
-        self.ln_1 = nn.RMSNorm(model_args.dim, eps=model_args.norm_eps)
-        self.attn = CausalSelfAttention(model_args)
-        self.ln_2 = nn.RMSNorm(model_args.dim, eps=model_args.norm_eps)
-        self.mlp = MLP(model_args)
-
-    def forward(self, x, freqs_cis):
-        x = x + self.attn(self.ln_1(x), freqs_cis)
-        x = x + self.mlp(self.ln_2(x))
-        return x
-
-# Model 
-class GPT(nn.Module):
-    def __init__(self, model_args : GPTConfig):
-        super().__init__()
-        self.model_args = model_args
-
-        self.transformer = nn.ModuleDict(dict(
-            wte = nn.Embedding(model_args.vocab_size, model_args.dim),
-            h = nn.ModuleList([Block(model_args) for _ in range(model_args.n_layers)]),
-            ln_f = nn.RMSNorm(model_args.dim, eps=model_args.norm_eps),
-        ))
-
-        self.lm_head = nn.Linear(model_args.dim, model_args.vocab_size, bias=False)
-
-        # init params
-        self.apply(self._init_weights)
-
-        # Non-persistent buffer: moves with model.to(device), excluded from optimizer params and checkpoints
-        self.register_buffer("freqs_cis", precompute_freqs_cis(model_args), persistent=False)
-
-    def _init_weights(self, module):
-        if isinstance(module, nn.Linear):
-            if module is self.lm_head:
-                nn.init.zeros_(module.weight)
-                return
-            std = module.in_features ** -0.5 # 1 / sqrt(n) fan-in scaling
-            if hasattr(module, 'NANOLLM_SCALE_INIT'):
-                std *= (2 * self.model_args.n_layers) ** -0.5 # 1 / sqrt(2L) depth scaling
-            nn.init.trunc_normal_(module.weight, mean=0.0, std=std, a=-3.0 * std, b=3.0 * std)
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.Embedding):
-            std = 1.0
-            nn.init.trunc_normal_(module.weight, mean=0.0, std=std, a=-3.0 * std, b=3.0 * std)
-
-    def forward(self, idx, targets=None):
-        # idx is shape : [batch_size, seq_len]
-        batch_size, seq_len = idx.size()
-        assert seq_len <= self.model_args.max_seq_len, f"Cannot forward sequence of length {seq_len}, block size is only {self.model_args.max_seq_len}"
-
-        x = self.transformer.wte(idx) # [batch_size, seq_len, dim]
-        freqs_cis = self.freqs_cis[:seq_len, :]
-
-        for block in self.transformer.h:
-            x = block(x, freqs_cis)
-
-        x = self.transformer.ln_f(x) # [batch_size, seq_len, dim]
-        logits = self.lm_head(x) # [batch_size, seq_len, vocab_size]
-        loss = None 
-
-        if targets is not None:
-            # Logits are of shape [batch_size, seq_len, vocab_size], targets are of shape [batch_size, seq_len]
-            # logits [batch_size, seq_len, vocab_size] --> [batch_size * seq_len, vocab_size]
-            # targets [batch_size, seq_len] --> [batch_size * seq_len]
-            # ignore_index=-1 means that the loss will ignore the positions where the target is -1 (padding)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
-        return logits, loss
-
-    def configure_optimizers(self, weight_decay, learning_rate, device):
-        # Start with all of the candidate parameters (that requires grad)
-        param_dict = {name: param for name, param in self.named_parameters() if param.requires_grad}
-        # Create optimizer groups for weight decay and no weight decay
-        # Any parameters that is 2D (like matmuls + embeddings) will be weight decayed, all bias and LayerNorm weights will not be weight decayed
-        decay_params = [param for name, param in param_dict.items() if param.ndim >= 2]
-        no_decay_params = [param for name, param in param_dict.items() if param.ndim < 2]
-        optim_groups = [
-            {"params": decay_params, "weight_decay": weight_decay},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ]
-
-        num_decay_params = sum(p.numel() for p in decay_params)
-        num_no_decay_params = sum(p.numel() for p in no_decay_params)
-
-        if master_process:
-            print(f"num decayed parameter tensors: {len(decay_params)}, num decayed parameters: {num_decay_params}")
-            print(f"num non-decayed parameter tensors: {len(no_decay_params)}, num non-decayed parameters: {num_no_decay_params}")
-
-        # Using Fused Adam optimizer from PyTorch
-        use_fused = True if device.type == 'cuda' else False
-        if master_process:
-            print(f"Using Fused Adam: {use_fused}")
-        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
-        return optimizer
-
-
-# ---------------------------------------------------------------------------------------------------------------------------------------
 
 def load_tokens(filename):
     npt = np.load(filename)
