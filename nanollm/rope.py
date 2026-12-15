@@ -12,9 +12,8 @@ def precompute_freqs_cis(args : GPTConfig) -> torch.Tensor:
         torch.Tensor: The precomputed frequencies for the RoPE mechanism.
     """
 
-    assert args.dim % args.n_heads == 0, "Head dimension must be divisible by the number of heads."
-    head_dim = args.dim // args.n_heads
-    assert head_dim % 2 == 0, "Head dimension must be even for RoPE."
+    assert args.qk_rope_head_dim > 0 and args.qk_rope_head_dim % 2 == 0, "qk_rope_head_dim must be positive and even for RoPE"      
+    head_dim = args.qk_rope_head_dim
     base = args.rope_theta_base
     seq_len = args.max_seq_len
 

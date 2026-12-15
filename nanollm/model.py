@@ -9,51 +9,80 @@ from nanollm.model_args import GPTConfig
 # RoPE functions
 from nanollm.rope import precompute_freqs_cis, apply_rotary_emb
 
-# GQA : Grouped Query Attention
+# MLA : Multi-Latent Attention
 class CausalSelfAttention(nn.Module):
     def __init__(self, model_args : GPTConfig):
         super().__init__()
-        assert model_args.dim % model_args.n_heads == 0
-        assert model_args.n_heads % model_args.n_kv_heads == 0, "n_heads must be divisible by n_kv_heads for GQA"
         self.model_args = model_args
         self.dim = model_args.dim
         self.n_heads = model_args.n_heads
-        self.n_kv_heads = model_args.n_kv_heads
-        self.head_dim = self.dim // self.n_heads
 
-        self.n_rep = self.n_heads // self.n_kv_heads # number of query heads per key/value head
+        # MLA specific parameters 
+        self.q_lora_rank = model_args.q_lora_rank # 0 
+        self.kv_lora_rank = model_args.kv_lora_rank # 128
+        self.qk_nope_head_dim = model_args.qk_nope_head_dim # 64
+        self.qk_rope_head_dim = model_args.qk_rope_head_dim # 32
+        self.qk_head_dim = (
+            self.qk_nope_head_dim + self.qk_rope_head_dim
+        ) # 64 + 32 = 96
+        self.v_head_dim = model_args.v_head_dim # 64
 
-        self.wq = nn.Linear(self.dim, self.dim, bias=False)
-        self.wk = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
-        self.wv = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
+        assert self.q_lora_rank == 0, "q_lora_rank must be 0 for MLA"
+
+        self.wq = nn.Linear(self.dim, self.n_heads * self.qk_head_dim, bias=False)
+
+        self.wkv_a = nn.Linear(self.dim, self.kv_lora_rank + self.qk_rope_head_dim, bias=False)
+        self.kv_norm = nn.RMSNorm(self.kv_lora_rank, eps=model_args.norm_eps)
+        self.wkv_b = nn.Linear(self.kv_lora_rank, self.n_heads * (self.qk_nope_head_dim + self.v_head_dim), bias=False)
+
+        self.register_buffer("cache_kv", None, persistent=False)                                                 
+        self.softmax_scale = 1 / (self.qk_head_dim ** 0.5)                           
+        self.wq_abs = None                                                                                       
+        self.wo_abs = None
 
         # KV cache (lazily allocated during inference)
         self.register_buffer("cache_k", None, persistent=False)
         self.register_buffer("cache_v", None, persistent=False)
     
         # Output projection
-        self.c_proj = nn.Linear(model_args.dim, model_args.dim, bias=False)
-        self.c_proj.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
-
-    def repeat_kv(self, x, n_rep):
-        assert self.n_kv_heads * n_rep == self.n_heads, "n_kv_heads * n_rep must equal n_heads"
-        if n_rep == 1:
-            return x
-        batch_size, n_kv_heads, seq_len, head_dim = x.size()
-        return (
-            x[:, :, None, :, :].expand(batch_size, n_kv_heads, n_rep, seq_len, head_dim).reshape(batch_size, n_kv_heads * n_rep, seq_len, head_dim)
-        )
+        self.wo = nn.Linear(self.n_heads * self.v_head_dim, model_args.dim, bias=False)
+        self.wo.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
     
     def forward(self, x, freqs_cis, start_pos: int = 0, use_cache: bool = False):
+        if not self.training and self.wq_abs is not None and self.wo_abs is not None:
+            return self.forward_absorbed(x, freqs_cis, start_pos=start_pos, use_cache=use_cache)
+        
         batch_size, seq_len, _ = x.size() # [batch_size, seq_len, dim]
 
-        q = self.wq(x).view(batch_size, seq_len, self.n_heads, self.head_dim) # [batch_size, seq_len, n_heads, head_dim]
-        k = self.wk(x).view(batch_size, seq_len, self.n_kv_heads, self.head_dim) # [batch_size, seq_len, n_kv_heads, head_dim]
-        v = self.wv(x).view(batch_size, seq_len, self.n_kv_heads, self.head_dim) # [batch_size, seq_len, n_kv_heads, head_dim]
+        # Query Projection
+        q = self.wq(x) # [batch_size, seq_len, n_heads * qk_head_dim]
+        q = q.view(batch_size, seq_len, -1, self.qk_head_dim) # [batch_size, seq_len, n_heads, qk_head_dim]
+        # q_nope [batch_size, seq_len, n_heads, qk_nope_head_dim], q_rope [batch_size, seq_len, n_heads, qk_rope_head_dim]
+        q_nope, q_rope = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
-        # [RoPE] Rotate only the Q and K tokens using freqs_cis[start_pos : start_pos + seq_len]
-        q = apply_rotary_emb(q, freqs_cis) # [batch_size, seq_len, n_heads, head_dim]
-        k = apply_rotary_emb(k, freqs_cis) # [batch_size, seq_len, n_kv_heads, head_dim]
+        # [RoPE] Rotate only the rope part of the Q tokens using freqs_cis[start_pos : start_pos + seq_len]
+        q_rope = apply_rotary_emb(q_rope, freqs_cis) # [batch_size, seq_len, n_heads, qk_rope_head_dim]
+
+        q = torch.cat([q_nope, q_rope], dim=-1) # [batch_size, seq_len, n_heads, qk_head_dim]
+
+        # Key and Value Projections
+        # kv : [batch_size, seq_len, kv_lora_rank + qk_rope_head_dim]
+        kv = self.wkv_a(x) 
+
+        kv, k_rope = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        # kv : [batch_size, seq_len, kv_lora_rank] --> This is compressed latent
+        # k_rope : [batch_size, seq_len, qk_rope_head_dim] --> This is the decoupled RoPE part of K
+
+        kv = self.kv_norm(kv) # [batch_size, seq_len, kv_lora_rank]
+        kv = self.wkv_b(kv).view(batch_size, seq_len, self.n_heads, self.qk_nope_head_dim + self.v_head_dim) 
+        k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)   
+
+        # [RoPE] Rotate only the rope part of K tokens using freqs_cis[start_pos : start_pos + seq_len]
+        k_rope = apply_rotary_emb(k_rope.unsqueeze(2), freqs_cis) # [batch_size, seq_len, 1, qk_rope_head_dim]
+
+        k = torch.cat([k_nope, k_rope.expand(-1, -1, self.n_heads, -1)], dim=-1) # [batch_size, seq_len, n_heads, qk_head_dim]
+
+        v = v.view(batch_size, seq_len, self.n_heads, self.v_head_dim) # [batch_size, seq_len, n_heads, v_head_dim]
 
         assert use_cache or start_pos == 0, "start_pos > 0 is only valid when use_cache is True"
         if use_cache:
@@ -62,9 +91,8 @@ class CausalSelfAttention(nn.Module):
                 or self.cache_k.size(0) < batch_size
                 or self.cache_k.device != k.device
                 or self.cache_k.dtype != k.dtype):
-                cache_shape = (batch_size, self.model_args.max_seq_len, self.n_kv_heads,self.head_dim)
-                self.cache_k = torch.zeros(cache_shape, device=k.device, dtype=k.dtype)
-                self.cache_v = torch.zeros(cache_shape, device=v.device, dtype=v.dtype)
+                self.cache_k = torch.zeros((batch_size, self.model_args.max_seq_len, self.n_heads, self.qk_head_dim), device=k.device, dtype=k.dtype)
+                self.cache_v = torch.zeros((batch_size, self.model_args.max_seq_len, self.n_heads, self.v_head_dim), device=v.device, dtype=v.dtype)
 
             # [Cache Write] Save new post-RoPE K and V into slots [start_pos : start_pos + seq_len]
             self.cache_k[:batch_size, start_pos : start_pos + seq_len] = k
@@ -74,32 +102,182 @@ class CausalSelfAttention(nn.Module):
             k = self.cache_k[:batch_size, : start_pos + seq_len] # [batch_size, total_len, n_kv_heads, head_dim]
             v = self.cache_v[:batch_size, : start_pos + seq_len] # [batch_size, total_len, n_kv_heads, head_dim]
 
-        # Transpose for attention computation
-        # Note: q still has seq_len (new tokens only), while k and v now have total_len = start_pos + seq_len
-        q = q.transpose(1, 2) # [batch_size, n_heads, seq_len, head_dim]
-        k = k.transpose(1, 2) # [batch_size, n_kv_heads, total_len, head_dim]
-        v = v.transpose(1, 2) # [batch_size, n_kv_heads, total_len, head_dim]
-
-        k = self.repeat_kv(k, self.n_rep) # [batch_size, n_heads, total_len, head_dim]
-        v = self.repeat_kv(v, self.n_rep) # [batch_size, n_heads, total_len, head_dim]
+        q = q.transpose(1, 2) # [batch_size, n_heads, seq_len, qk_head_dim]
+        k = k.transpose(1, 2) # [batch_size, n_heads, seq_len, qk_head_dim]
+        v = v.transpose(1, 2) # [batch_size, n_heads, seq_len, v_head_dim]
 
         # Using Flash Attention via PyTorch SDPA
         if start_pos == 0:
             # Training or Prefill: q and k align from token 0 -> fast built-in causal FlashAttention
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True) # [batch_size, n_heads, seq_len, head_dim]
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.softmax_scale) # [batch_size, n_heads, seq_len, head_dim]
         elif seq_len == 1:
             # Inference: single-token decode
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=False) # [batch_size, n_heads, 1, head_dim]
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=self.softmax_scale) # [batch_size, n_heads, 1, head_dim]
         else:
             # Multi-token decode / Chunked prefill: manually mask out the future tokens in the attention matrix
             total_len = start_pos + seq_len
             q_pos = torch.arange(start_pos, total_len, device=q.device)[:, None] # [seq_len, 1] 
             k_pos = torch.arange(total_len, device=k.device)[None, :] # [1, total_len]
             causal_mask = q_pos >= k_pos # [seq_len, total_len]
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=causal_mask) # [batch_size, n_heads, seq_len, head_dim]
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=causal_mask, scale=self.softmax_scale) # [batch_size, n_heads, seq_len, head_dim]
 
-        y = y.transpose(1, 2).contiguous().view(batch_size, seq_len, self.dim) # [batch_size, seq_len, dim]
-        y = self.c_proj(y) # [batch_size, seq_len, dim]
+        y = y.transpose(1, 2).contiguous().view(batch_size, seq_len, self.n_heads * self.v_head_dim)
+        y = self.wo(y)
+
+        return y
+
+    @torch.no_grad()
+    def absorb_mla_weights(self) -> None:
+        if self.q_lora_rank != 0:
+            raise NotImplementedError()
+
+        n_heads = self.n_heads
+        dim = self.dim
+        qk_nope_head_dim = self.qk_nope_head_dim
+        qk_rope_head_dim = self.qk_rope_head_dim
+        v_head_dim = self.v_head_dim
+        kv_lora_rank = self.kv_lora_rank
+
+        device = self.wq.weight.device
+        dtype = self.wq.weight.dtype
+
+        # wq is stored as [n_heads * qk_head_dim, dim] i.e. (out_features, in_features), we need to reshape it to [n_heads, qk_head_dim, dim]
+        wq = self.wq.weight.view(
+            n_heads,
+            qk_nope_head_dim + qk_rope_head_dim,
+            dim
+        )
+
+        # wq_nope: [n_heads, qk_nope_head_dim, dim]
+        wq_nope, wq_rope = torch.split(wq, [qk_nope_head_dim, qk_rope_head_dim], dim=1)
+
+        wkv_b = self.wkv_b.weight.view(
+            n_heads,
+            qk_nope_head_dim + v_head_dim,
+            kv_lora_rank
+        )
+
+        # w_uk: [n_heads, qk_nope_head_dim, kv_lora_rank]
+        # w_uv: [n_heads, v_head_dim, kv_lora_rank]
+        w_uk, w_uv = torch.split(wkv_b, [qk_nope_head_dim, v_head_dim], dim=1)
+
+        # We are interseted in wq_nope and w_uk, which are the weights for the up linear projections of q and k without RoPE.
+        # (w_uk).T @ (wq_nope)
+        wq_abs_nope = torch.bmm(
+            w_uk.float().transpose(1, 2), # [n_heads, kv_lora_rank, qk_nope_head_dim]
+            wq_nope.float() # [n_heads, qk_nope_head_dim, dim]
+        ).to(device=device, dtype=dtype) # [n_heads, kv_lora_rank, dim]
+
+        # each new query head is [absorbed_nope : original RoPE]
+        wq_abs = torch.cat(
+            [wq_abs_nope, wq_rope], dim=1
+        ).reshape(n_heads * (kv_lora_rank + qk_rope_head_dim), dim)
+
+        self.wq_abs = nn.Linear(
+            dim,
+            n_heads * (kv_lora_rank + qk_rope_head_dim),
+            bias=False,
+            device=device,
+            dtype=dtype
+        )
+
+        self.wq_abs.weight.copy_(wq_abs)
+        self.wq_abs.requires_grad_(False)
+
+        # Now, another absorption of wo and w_uv
+        # wo : [dim, n_heads * v_head_dim] --> [dim, n_heads, v_head_dim]
+        wo = self.wo.weight.view(
+            dim,
+            n_heads,
+            v_head_dim
+        ).permute(1, 0, 2) # [n_heads, dim, v_head_dim]
+
+        # Doing BMM per head
+        # wo @ w_uv : [n_heads, dim, v_head_dim] @ [n_heads, v_head_dim, kv_lora_rank] --> [n_heads, dim, kv_lora_rank]
+        w_o_abs_per_head = torch.bmm(
+            wo.float(), # [n_heads, dim, v_head_dim]
+            w_uv.float() # [n_heads, v_head_dim, kv_lora_rank]
+        ).to(device=device, dtype=dtype) # [n_heads, dim, kv_lora_rank]
+
+        # Reshape back to [dim, n_heads * kv_lora_rank]
+        # [n_heads, dim, kv_lora_rank] --> [dim, n_heads, kv_lora_rank] --> [dim, n_heads * kv_lora_rank]
+        w_o_abs = w_o_abs_per_head.permute(1, 0, 2).reshape(dim, n_heads * kv_lora_rank)
+
+        self.wo_abs = nn.Linear(
+            n_heads * kv_lora_rank,
+            dim,
+            bias=False,
+            device=device,
+            dtype=dtype
+        )
+
+        self.wo_abs.weight.copy_(w_o_abs)
+        self.wo_abs.requires_grad_(False)
+
+    def forward_absorbed(self, x : torch.Tensor, freqs_cis : torch.Tensor, start_pos : int = 0, use_cache : bool = False) -> torch.Tensor:
+        """
+        Forward pass using the absorbed weights (wq_abs and wo_abs).
+        """
+        assert self.wq_abs is not None and self.wo_abs is not None, "Absorbed weights are not initialized. Call absorb_mla_weights() first."
+
+        batch_size, seq_len, _ = x.size() # [batch_size, seq_len, dim]
+
+        # Query projection 
+        # [batch_size, seq_len, dim] @ [dim, n_heads * (kv_lora_rank + qk_rope_head_dim)]
+        q = self.wq_abs(x) # [batch_size, seq_len, n_heads * (kv_lora_rank + qk_rope_head_dim)]
+        q = q.view(batch_size, seq_len, self.n_heads, self.kv_lora_rank + self.qk_rope_head_dim)
+        q_nope, q_rope = torch.split(q, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        # [RoPE] Rotate only the rope part of the Q tokens using freqs_cis[start_pos : start_pos + seq_len]
+        q_rope = apply_rotary_emb(q_rope, freqs_cis) # [batch_size, seq_len, n_heads, qk_rope_head_dim]
+        q = torch.cat([q_nope, q_rope], dim=-1) # [batch_size, seq_len, n_heads, kv_lora_rank + qk_rope_head_dim]
+
+        # Key and Value Projections
+        latent_raw , k_rope = torch.split(self.wkv_a(x), [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        # latent should be cached
+        latent = self.kv_norm(latent_raw) # [batch_size, seq_len, kv_lora_rank]
+
+        k_rope = apply_rotary_emb(k_rope.unsqueeze(2), freqs_cis) # [batch_size, seq_len, 1, qk_rope_head_dim]
+
+        # Pack latent and rope into one share head [B, S, 1, kv_lora_rank + qk_rope_head_dim]
+        kv = torch.cat([latent.unsqueeze(2), k_rope], dim=-1)
+
+        assert use_cache or start_pos == 0, "start_pos > 0 is only valid when use_cache is True"
+        if use_cache:
+             # [Cache Alloc] Lazily allocate compressed cache matching current batch_size, device, and dtype
+            if (self.cache_kv is None
+                or self.cache_kv.size(0) < batch_size
+                or self.cache_kv.device != kv.device
+                or self.cache_kv.dtype != kv.dtype):
+                self.cache_kv = torch.zeros((batch_size, self.model_args.max_seq_len, 1, self.kv_lora_rank + self.qk_rope_head_dim), device=kv.device, dtype=kv.dtype)
+
+            # [Cache Write] Save new [latent | k_rope] into slots [start_pos : start_pos + seq_len]
+            self.cache_kv[:batch_size, start_pos : start_pos + seq_len] = kv
+
+            # [Cache Read] Read valid prefix [0 : start_pos + seq_len]
+            kv = self.cache_kv[:batch_size, : start_pos + seq_len] # [batch_size, total_len, 1, kv_lora_rank + qk_rope_head_dim] 
+
+        q = q.transpose(1, 2) # [batch_size, n_heads, seq_len, kv_lora_rank + qk_rope_head_dim]
+        kv = kv.transpose(1, 2) # [batch_size, 1, total_len, kv_lora_rank + qk_rope_head_dim]
+        k = kv
+        v = kv[..., :self.kv_lora_rank] # [batch_size, 1, total_len, kv_lora_rank]
+
+        # Flash Attention via PyTorch SDPA (1 shared KV head broadcasts across n_heads)
+        if start_pos == 0:
+            # Training or Prefill: q and k align from token 0 -> fast built-in causal FlashAttention
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.softmax_scale) # [batch_size, n_heads, seq_len, head_dim]
+        elif seq_len == 1:
+            # Inference: single-token decode
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=self.softmax_scale) # [batch_size, n_heads, 1, head_dim]
+        else:
+            # Multi-token decode / Chunked prefill: manually mask out the future tokens in the attention matrix
+            total_len = start_pos + seq_len
+            q_pos = torch.arange(start_pos, total_len, device=q.device)[:, None] # [seq_len, 1] 
+            k_pos = torch.arange(total_len, device=k.device)[None, :] # [1, total_len]
+            causal_mask = q_pos >= k_pos # [seq_len, total_len]
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=causal_mask, scale=self.softmax_scale) # [batch_size, n_heads, seq_len, head_dim]
+
+        y = y.transpose(1, 2).contiguous().view(batch_size, seq_len, self.n_heads * self.kv_lora_rank)
+        y = self.wo_abs(y)
 
         return y
 
@@ -108,14 +286,11 @@ class MLP(nn.Module):
     def __init__(self, model_args : GPTConfig):
         super().__init__()
         self.model_args = model_args
-        hidden_dim = int(2 * 4 * model_args.dim / 3)
-        if model_args.ffn_dim_multiplier is not None:
-            hidden_dim = int(model_args.ffn_dim_multiplier * hidden_dim)
-        hidden_dim = model_args.multiple_of * ((hidden_dim + model_args.multiple_of - 1) // model_args.multiple_of)
+        assert model_args.inter_dim > 0, "inter_dim must be positive"
 
-        self.w1 = nn.Linear(model_args.dim, hidden_dim, bias=False) # gate projection
-        self.w3 = nn.Linear(model_args.dim, hidden_dim, bias=False) # up projection
-        self.w2 = nn.Linear(hidden_dim, model_args.dim, bias=False) # down projection
+        self.w1 = nn.Linear(model_args.dim, model_args.inter_dim, bias=False) # gate projection
+        self.w3 = nn.Linear(model_args.dim, model_args.inter_dim, bias=False) # up projection
+        self.w2 = nn.Linear(model_args.inter_dim, model_args.dim, bias=False) # down projection
         self.w2.NANOLLM_SCALE_INIT = 1 # For residual connections, scale the initialization of the weights by 1/sqrt(2 * n_layers)
 
     def forward(self, x):
@@ -270,11 +445,19 @@ class GPT(nn.Module):
 
         return idx
 
+    @torch.no_grad()
+    def absorb_mla_weights(self):
+        # Clear any existing KV caches before switching to absorbed weights
+        self.reset_kv_cache()
+        for block in self.transformer.h:
+            block.attn.absorb_mla_weights()
+
     def reset_kv_cache(self):
         # Free lazily allocated KV caches across all transformer blocks
         for block in self.transformer.h:
             block.attn.cache_k = None
             block.attn.cache_v = None
+            block.attn.cache_kv = None
 
     def configure_optimizers(self, weight_decay, learning_rate, device):
         # Start with all of the candidate parameters (that requires grad)
