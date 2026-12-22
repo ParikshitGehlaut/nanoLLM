@@ -1,5 +1,8 @@
+import argparse
+import json
 import time
 import math
+from dataclasses import asdict
 import numpy as np
 
 # PyTorch libraries
@@ -16,6 +19,30 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from nanollm.model_args import GPTConfig
 # Import the GPT model class
 from nanollm.model import GPT
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Pretrain nanoLLM with MLA")
+    parser.add_argument("--log-dir", type=str, default="logs", help="Directory for logs, metrics, and checkpoints")
+    parser.add_argument("--log-file", type=str, default=None, help="Path to training log file (default: <log_dir>/training_log.txt)")
+    parser.add_argument("--max-steps", type=int, default=1668 * 4, help="Total training steps (default: 6672)")
+    parser.add_argument("--warmup-iters", type=int, default=50, help="Linear warmup steps")
+    parser.add_argument("--val-every", type=int, default=250, help="Run validation every N steps (0 disables periodic validation)")
+    parser.add_argument("--val-steps", type=int, default=10, help="Number of validation batches per eval")
+    parser.add_argument("--ckpt-every", type=int, default=5000, help="Save periodic checkpoint every N steps (0 disables intermediate checkpoints)")
+    parser.add_argument("--save-final-ckpt", action=argparse.BooleanOptionalAction, default=True, help="Save checkpoint on final step")
+    parser.add_argument("--batch-size", type=int, default=64, help="Micro batch size per GPU")
+    parser.add_argument("--seq-len", type=int, default=1024, help="Sequence length")
+    parser.add_argument("--total-batch-size", type=int, default=524288, help="Global batch size in tokens")
+    parser.add_argument("--max-lr", type=float, default=6e-4, help="Peak learning rate")
+    parser.add_argument("--min-lr", type=float, default=6e-5, help="Minimum learning rate")
+    parser.add_argument("--peak-tflops", type=float, default=1307.4, help="Per-GPU BF16 dense peak TFLOP/s for MFU calculation")
+    parser.add_argument("--seed", type=int, default=1337, help="Random seed")
+    parser.add_argument("--no-compile", action="store_true", default=False, help="Skip torch.compile")
+    return parser.parse_args()
+
+
+args = parse_args()
 
 ddp = int(os.environ.get('RANK', -1)) != -1
 if ddp:
@@ -101,22 +128,26 @@ class DataLoaderLite:
 # ---------------------------------------------------------------------------------------------------------------------------------------
 # Training loop
 
-torch.manual_seed(1337)
+torch.manual_seed(args.seed)
 if torch.cuda.is_available():
-    torch.cuda.manual_seed(1337)
+    torch.cuda.manual_seed(args.seed)
 
 # Cosine Annealing Learning Rate Scheduler
-max_lr = 6e-4
-min_lr = max_lr * 0.1
-warmup_iters = 50
-max_steps = 1668 * 4 # 4 epochs of training on the dataset
+max_lr = args.max_lr
+min_lr = args.min_lr
+warmup_iters = args.warmup_iters
+max_steps = args.max_steps
+
+assert max_steps > 0, "max_steps must be positive"
+assert args.val_steps > 0, "val_steps must be positive"
+assert args.peak_tflops > 0, "peak_tflops must be positive"
 
 def get_lr(it):
     # 1. Linear warmup for the first warmup_iters steps
-    if it < warmup_iters:
+    if warmup_iters > 0 and it < warmup_iters:
         return max_lr * (it + 1) / warmup_iters
-    # 2. If iter > lr_decay_iters, then return min_lr
-    if it > max_steps:
+    # 2. If iter > lr_decay_iters or max_steps <= warmup_iters, then return min_lr
+    if it > max_steps or max_steps <= warmup_iters:
         return min_lr
     # 3. Cosine annealing from max_lr to min_lr
     decay_ratio = (it - warmup_iters) / (max_steps - warmup_iters)
@@ -124,9 +155,10 @@ def get_lr(it):
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # coeff ranges from 1 to 0
     return min_lr + coeff * (max_lr - min_lr)
 
-total_batch_size = 524288 # 2**19, ~0.5M, in number of tokens 
-B = 64 # micro batch size
-T = 1024 # sequence length
+total_batch_size = args.total_batch_size # default: 2**19, ~0.5M, in number of tokens
+B = args.batch_size # micro batch size
+T = args.seq_len # sequence length
+assert B > 0 and T > 0, "batch_size and seq_len must be positive"
 assert total_batch_size % (B * T * ddp_world_size) == 0, f"total_batch_size must be divisible by B * T * ddp_world_size"
 grad_accum_steps = total_batch_size // (B * T * ddp_world_size) # each GPU will process B * T tokens, and there are ddp_world_size GPUs.
 
@@ -142,9 +174,10 @@ val_loader = DataLoaderLite(batch_size=B, seq_len=T, device=device, process_rank
 torch.set_float32_matmul_precision('high')
 
 # Create Model
-model = GPT(GPTConfig(vocab_size=50304))
+model = GPT(GPTConfig(vocab_size=50304, max_seq_len=max(1024, T)))
 model.to(device)
-model = torch.compile(model)
+if not args.no_compile:
+    model = torch.compile(model)
 if ddp:
     model = DDP(model, device_ids=[ddp_local_rank])
 
@@ -161,13 +194,39 @@ if master_process:
 optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=min_lr, device=device)
 
 # Create a log directory for saving checkpoints and logs
-log_dir = 'logs'
-os.makedirs(log_dir, exist_ok=True)
-log_file = os.path.join(log_dir, 'training_log.txt')
-with open(log_file, 'w') as f:
-    pass # just create an empty log file
+log_dir = args.log_dir
+log_file = args.log_file if args.log_file is not None else os.path.join(log_dir, 'training_log.txt')
+metrics_file = os.path.join(log_dir, 'metrics.jsonl')
+run_config_file = os.path.join(log_dir, 'run_config.json')
+if master_process:
+    os.makedirs(log_dir, exist_ok=True)
+    log_parent = os.path.dirname(log_file)
+    if log_parent:
+        os.makedirs(log_parent, exist_ok=True)
+    with open(log_file, 'w') as f:
+        pass # just create an empty log file
+    with open(metrics_file, 'w') as f:
+        pass
+    run_config = {
+        'model_args': asdict(raw_model.model_args),
+        'nparams': int(nparams),
+        'flops_per_token': int(num_flops_per_token),
+        'cli_args': vars(args),
+        'ddp': ddp,
+        'ddp_world_size': ddp_world_size,
+        'grad_accum_steps': grad_accum_steps,
+        'tokens_per_step': int(B * T * grad_accum_steps * ddp_world_size),
+        'torch_version': torch.__version__,
+        'hip_version': getattr(torch.version, 'hip', None),
+        'cuda_version': getattr(torch.version, 'cuda', None),
+        'device_type': device.type,
+        'device_name': torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu',
+    }
+    with open(run_config_file, 'w') as f:
+        json.dump(run_config, f, indent=2)
 
 
+train_start_time = time.time()
 for iter in range(max_steps):
     # Training step
     model.train()
@@ -199,37 +258,68 @@ for iter in range(max_steps):
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     t1 = time.time()
+    elapsed_step_s = max(t1 - t0, 1e-12)
     dt = (t1 - t0) * 1000  # milliseconds
 
     tokens_processed = train_loader.B * train_loader.T * grad_accum_steps * ddp_world_size
-    tokens_per_second = tokens_processed / (t1 - t0)
+    tokens_per_second = tokens_processed / elapsed_step_s
     achieved_tflops = (num_flops_per_token * tokens_per_second) / 1e12
+    mfu_pct = 100.0 * achieved_tflops / (ddp_world_size * args.peak_tflops)
 
-    if master_process and (iter < 10 or iter % 10 == 0):
-        with open(log_file, 'a') as f:
-            f.write(f"Step {iter}| Loss: {loss_accum.item():.6f}| Norm: {norm.item():.4f}| Time: {dt:.2f} ms| Tokens/sec: {tokens_per_second:.2f}| LR: {lr:.6e}| Achieved TFLOPs: {achieved_tflops:.2f}\n")
+    # Measure peak VRAM across all ranks before entering master_process guard
+    local_vram_gib = (torch.cuda.max_memory_allocated(device) / (1024 ** 3)) if device.type == 'cuda' else 0.0
+    if ddp:
+        vram_tensor = torch.tensor(local_vram_gib, device=device, dtype=torch.float64)
+        dist.all_reduce(vram_tensor, op=dist.ReduceOp.MAX)
+        max_vram_gib = vram_tensor.item()
+    else:
+        max_vram_gib = local_vram_gib
 
-        if iter > 0 and iter % 5000 == 0 or last_step:
-            # Save a checkpoint every 5000 iterations
-            checkpoint_path = os.path.join(log_dir, f"checkpoint_iter_{iter}.pt")
-            checkpoint = {
-                'model_state_dict': raw_model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'iter': iter,
+    if master_process:
+        with open(metrics_file, 'a') as f:
+            f.write(json.dumps({
+                'event': 'train',
+                'step': iter,
+                'tokens_seen': (iter + 1) * tokens_processed,
+                'elapsed_sec': t1 - train_start_time,
                 'loss': loss_accum.item(),
-            }
-            torch.save(checkpoint, checkpoint_path)
-            with open(log_file, 'a') as f:
-                f.write(f"Saved checkpoint to {checkpoint_path}\n")
+                'norm': norm.item(),
+                'dt_ms': dt,
+                'tokens_per_sec': tokens_per_second,
+                'lr': lr,
+                'achieved_tflops': achieved_tflops,
+                'mfu_pct': mfu_pct,
+                'max_vram_gib': max_vram_gib,
+            }) + '\n')
 
-    # Validation step every 250 iterations
-    if iter % 250 == 0 or last_step:
+    if master_process and (iter < 10 or iter % 10 == 0 or last_step):
+        with open(log_file, 'a') as f:
+            f.write(
+                f"Step {iter}| Loss: {loss_accum.item():.6f}| Norm: {norm.item():.4f}| Time: {dt:.2f} ms| "
+                f"Tokens/sec: {tokens_per_second:.2f}| LR: {lr:.6e}| Achieved TFLOPs: {achieved_tflops:.2f}| "
+                f"MFU: {mfu_pct:.2f}%| MaxVRAM: {max_vram_gib:.2f} GiB\n"
+            )
+
+    if master_process and ((args.ckpt_every > 0 and iter > 0 and iter % args.ckpt_every == 0) or (args.save_final_ckpt and last_step)):
+        checkpoint_path = os.path.join(log_dir, f"checkpoint_iter_{iter}.pt")
+        checkpoint = {
+            'model_state_dict': raw_model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+            'iter': iter,
+            'loss': loss_accum.item(),
+        }
+        torch.save(checkpoint, checkpoint_path)
+        with open(log_file, 'a') as f:
+            f.write(f"Saved checkpoint to {checkpoint_path}\n")
+
+    # Validation step
+    if (args.val_every > 0 and iter % args.val_every == 0) or last_step:
         model.eval()
         val_loader.reset() # reset the validation loader to start from the beginning
 
         with torch.no_grad():
             val_loss_accum = 0.0
-            val_steps = 10
+            val_steps = args.val_steps
             for _ in range(val_steps):
                 x, y = val_loader.next_batch()
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
@@ -241,6 +331,14 @@ for iter in range(max_steps):
         if master_process:
             with open(log_file, 'a') as f:
                 f.write(f"Validation Loss: {val_loss_accum.item():.6f}\n")
+            with open(metrics_file, 'a') as f:
+                f.write(json.dumps({
+                    'event': 'val',
+                    'step': iter,
+                    'tokens_seen': (iter + 1) * tokens_processed,
+                    'elapsed_sec': time.time() - train_start_time,
+                    'val_loss': val_loss_accum.item(),
+                }) + '\n')
 
 if ddp:
     destroy_process_group()

@@ -2,12 +2,65 @@
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 # Import the GPTConfig dataclass
 from nanollm.model_args import GPTConfig
 
 # RoPE functions
 from nanollm.rope import precompute_freqs_cis, apply_rotary_emb
+
+_CUDA_SDPA_BACKENDS = [
+    SDPBackend.FLASH_ATTENTION,
+    SDPBackend.EFFICIENT_ATTENTION,
+    SDPBackend.CUDNN_ATTENTION,
+]
+
+
+def _sdpa_no_math(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    v_head_dim: int,
+    scale: float,
+    start_pos: int,
+    seq_len: int,
+) -> torch.Tensor:
+    if v.size(-1) < k.size(-1):
+        v = F.pad(v, (0, k.size(-1) - v.size(-1)))
+        if k.size(1) == q.size(1):
+            q = q.contiguous()
+            k = k.contiguous()
+            v = v.contiguous()
+    if k.size(1) != q.size(1):
+        k = k.expand(-1, q.size(1), -1, -1)
+    if v.size(1) != q.size(1):
+        v = v.expand(-1, q.size(1), -1, -1)
+
+    if start_pos == 0:
+        sdpa_kwargs = {"is_causal": True}
+    elif seq_len == 1:
+        sdpa_kwargs = {"is_causal": False}
+    else:
+        if q.is_cuda and k.size(-1) == 96:
+            pad = 128 - 96
+            q = F.pad(q, (0, pad))
+            k = F.pad(k, (0, pad))
+            v = F.pad(v, (0, pad))
+        total_len = start_pos + seq_len
+        q_pos = torch.arange(start_pos, total_len, device=q.device)[:, None]
+        k_pos = torch.arange(total_len, device=k.device)[None, :]
+        sdpa_kwargs = {"attn_mask": q_pos >= k_pos}
+
+    if q.is_cuda:
+        with sdpa_kernel(_CUDA_SDPA_BACKENDS, set_priority=True):
+            y = F.scaled_dot_product_attention(q, k, v, scale=scale, **sdpa_kwargs)
+    else:
+        y = F.scaled_dot_product_attention(q, k, v, scale=scale, **sdpa_kwargs)
+
+    if y.size(-1) != v_head_dim:
+        y = y[..., :v_head_dim]
+    return y
 
 # MLA : Multi-Latent Attention
 class CausalSelfAttention(nn.Module):
@@ -106,20 +159,14 @@ class CausalSelfAttention(nn.Module):
         k = k.transpose(1, 2) # [batch_size, n_heads, seq_len, qk_head_dim]
         v = v.transpose(1, 2) # [batch_size, n_heads, seq_len, v_head_dim]
 
-        # Using Flash Attention via PyTorch SDPA
-        if start_pos == 0:
-            # Training or Prefill: q and k align from token 0 -> fast built-in causal FlashAttention
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.softmax_scale) # [batch_size, n_heads, seq_len, head_dim]
-        elif seq_len == 1:
-            # Inference: single-token decode
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=self.softmax_scale) # [batch_size, n_heads, 1, head_dim]
-        else:
-            # Multi-token decode / Chunked prefill: manually mask out the future tokens in the attention matrix
-            total_len = start_pos + seq_len
-            q_pos = torch.arange(start_pos, total_len, device=q.device)[:, None] # [seq_len, 1] 
-            k_pos = torch.arange(total_len, device=k.device)[None, :] # [1, total_len]
-            causal_mask = q_pos >= k_pos # [seq_len, total_len]
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=causal_mask, scale=self.softmax_scale) # [batch_size, n_heads, seq_len, head_dim]
+        # Using Flash / Efficient Attention via PyTorch SDPA (no MATH fallback on CUDA/ROCm)
+        y = _sdpa_no_math(
+            q, k, v,
+            v_head_dim=self.v_head_dim,
+            scale=self.softmax_scale,
+            start_pos=start_pos,
+            seq_len=seq_len,
+        )
 
         y = y.transpose(1, 2).contiguous().view(batch_size, seq_len, self.n_heads * self.v_head_dim)
         y = self.wo(y)
@@ -261,20 +308,14 @@ class CausalSelfAttention(nn.Module):
         k = kv
         v = kv[..., :self.kv_lora_rank] # [batch_size, 1, total_len, kv_lora_rank]
 
-        # Flash Attention via PyTorch SDPA (1 shared KV head broadcasts across n_heads)
-        if start_pos == 0:
-            # Training or Prefill: q and k align from token 0 -> fast built-in causal FlashAttention
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.softmax_scale) # [batch_size, n_heads, seq_len, head_dim]
-        elif seq_len == 1:
-            # Inference: single-token decode
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=False, scale=self.softmax_scale) # [batch_size, n_heads, 1, head_dim]
-        else:
-            # Multi-token decode / Chunked prefill: manually mask out the future tokens in the attention matrix
-            total_len = start_pos + seq_len
-            q_pos = torch.arange(start_pos, total_len, device=q.device)[:, None] # [seq_len, 1] 
-            k_pos = torch.arange(total_len, device=k.device)[None, :] # [1, total_len]
-            causal_mask = q_pos >= k_pos # [seq_len, total_len]
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=causal_mask, scale=self.softmax_scale) # [batch_size, n_heads, seq_len, head_dim]
+        # Flash / Efficient Attention via PyTorch SDPA (V zero-padded & 1 KV head expanded to n_heads; no MATH on CUDA/ROCm)
+        y = _sdpa_no_math(
+            q, k, v,
+            v_head_dim=self.kv_lora_rank,
+            scale=self.softmax_scale,
+            start_pos=start_pos,
+            seq_len=seq_len,
+        )
 
         y = y.transpose(1, 2).contiguous().view(batch_size, seq_len, self.n_heads * self.kv_lora_rank)
         y = self.wo_abs(y)
